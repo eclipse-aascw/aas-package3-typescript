@@ -2,6 +2,14 @@
 
 ## 1.2.0 (2026-12-01)
 
+* `Close()` now flushes a read-write package if it has been modified since it was opened or last flushed,
+  following SQLite's commit semantics. Up to 1.1.0, unflushed changes were dropped. An unmodified package
+  is left untouched. See [Migrating from 1.1.0 and earlier](doc/getting-started/installation.md#migrating-from-110-and-earlier),
+  since `Close()` in a `finally` block now writes a half-done modification when an error is thrown (#120)
+* Add `WithPackage`, which closes and thus flushes a package when its body completes, and discards the changes
+  when the body or the final flush throws (#120)
+* Add `CloseAsync()` and `FlushSync()`, and `Discard()` to close a read-write package without writing (#120)
+* Throw `ErrPackageClosed` when a closed package or its parts are used (#120)
 * Add SECURITY.md and NOTICE.md, and complete the package metadata (`author`, `bugs` and `homepage`) (#129)
 * Add REUSE-compliant copyright and license headers (#111)
 * Add this changelog and ship it with the package
