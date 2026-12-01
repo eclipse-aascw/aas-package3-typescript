@@ -19,6 +19,7 @@ const OpcContentTypesNamespace = 'http://schemas.openxmlformats.org/package/2006
 export const ErrNoOriginPart = 'no origin part found';
 export const ErrPartNotFound = 'part not found';
 export const ErrInvalidFormat = 'invalid package format';
+export const ErrPackageClosed = 'package is closed';
 
 interface Relationship {
   id: string;
@@ -35,6 +36,7 @@ interface XmlNodeLike {
 
 interface PackageSink {
   write(data: Uint8Array): Promise<void>;
+  writeSync(data: Uint8Array): void;
 }
 
 export interface ReadSeeker {
@@ -42,23 +44,87 @@ export interface ReadSeeker {
 }
 
 export interface ReadWriteSeeker extends ReadSeeker {
+  /**
+   * Replace the whole content of the stream with `data`.
+   *
+   * If the stream currently holds more bytes than `data`, the remaining bytes
+   * must be removed. Otherwise a package that shrank, e.g., after deleting a
+   * part, leaves stale bytes behind and can not be opened anymore.
+   */
   writeAll(data: Uint8Array): void | Promise<void>;
 }
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return typeof (value as PromiseLike<unknown> | undefined)?.then === 'function';
+}
+
+type WriteFileSync = (path: string, data: Uint8Array) => void;
+
 class FileSink implements PackageSink {
-  constructor(private readonly path: string) {}
+  // node:fs can only be imported asynchronously in ES modules, so the
+  // synchronous writer is resolved up front when the package is opened.
+  constructor(
+    private readonly path: string,
+    private readonly writeFileSync: WriteFileSync
+  ) {}
+
+  static async create(path: string): Promise<FileSink> {
+    const fs = await import('node:fs');
+    return new FileSink(path, fs.writeFileSync);
+  }
 
   async write(data: Uint8Array): Promise<void> {
     const fs = await import('node:fs/promises');
     await fs.writeFile(this.path, data);
   }
+
+  writeSync(data: Uint8Array): void {
+    this.writeFileSync(this.path, data);
+  }
 }
 
 class StreamSink implements PackageSink {
+  // Whether writeAll has been observed to return a Promise.
+  private writesAsynchronously = false;
+  // A write started by writeSync which could not be awaited there.
+  private pending: Promise<void> | null = null;
+
   constructor(private readonly stream: ReadWriteSeeker) {}
 
   async write(data: Uint8Array): Promise<void> {
+    if (this.pending) {
+      // Let the unconfirmed write finish first so that it can not overwrite
+      // this one. Its outcome does not matter since this write replaces the
+      // whole content anyway.
+      const pending = this.pending;
+      this.pending = null;
+      await pending;
+    }
     await this.stream.writeAll(data);
+  }
+
+  writeSync(data: Uint8Array): void {
+    if (!this.writesAsynchronously) {
+      const result = this.stream.writeAll(data);
+      if (!isPromiseLike(result)) {
+        return;
+      }
+
+      // We only learn that the stream is asynchronous once writeAll has been
+      // called, so this write is already under way, but we can not wait for it.
+      // Keep it so that the next asynchronous write waits for it, and swallow
+      // its error as it is not confirmed anyway.
+      this.writesAsynchronously = true;
+      this.pending = Promise.resolve(result).then(
+        () => undefined,
+        () => undefined
+      );
+    }
+
+    throw new Error(
+      'the stream writes asynchronously (writeAll returned a Promise), so it can not be ' +
+        'flushed synchronously and the write is not confirmed; use Flush() or CloseAsync() instead'
+    );
   }
 }
 
@@ -68,12 +134,22 @@ class PackageBase {
   public readonly entryNames = new Map<string, string>();
   public originURI = '';
   public nextRelID = 1;
+  // Set whenever the package changes in memory and cleared by a flush, so that
+  // closing an unchanged package leaves the file or stream untouched.
+  public modified = false;
+  public closed = false;
 
   constructor(
     public readonly path: string,
     public readWrite: boolean,
     public readonly sink: PackageSink | null
   ) {}
+
+  ensureOpen(): void {
+    if (this.closed) {
+      throw new Error(ErrPackageClosed);
+    }
+  }
 
   addRelationship(sourcePath: string, targetPath: string, relType: string): string {
     const id = `R${this.nextRelID.toString(16).padStart(8, '0')}`;
@@ -114,18 +190,28 @@ class PackageBase {
     );
   }
 
-  removeAllRelationshipsWithSourceOrTarget(uriPath: string): void {
+  /**
+   * Remove all relationships from or to the given part and report whether any
+   * relationship has been removed.
+   */
+  removeAllRelationshipsWithSourceOrTarget(uriPath: string): boolean {
     const normalizedPath = normalizePathForMap(uriPath);
+    let removed = (this.relationships.get(normalizedPath)?.length ?? 0) > 0;
     this.relationships.delete(normalizedPath);
 
     for (const [source, rels] of this.relationships.entries()) {
       const filtered = rels.filter((rel) => normalizePathForMap(rel.target) !== normalizedPath);
+      if (filtered.length !== rels.length) {
+        removed = true;
+      }
       if (filtered.length === 0) {
         this.relationships.delete(source);
       } else {
         this.relationships.set(source, filtered);
       }
     }
+
+    return removed;
   }
 
   hasRelationship(sourcePath: string, targetPath: string, relType: string): boolean {
@@ -149,12 +235,26 @@ class PackageBase {
 }
 
 export class Part {
+  private contentType: string;
+
   constructor(
     public readonly URI: URL,
-    public ContentType: string,
+    contentType: string,
     private content: Uint8Array,
     public readonly pkg: PackageBase
-  ) {}
+  ) {
+    this.contentType = contentType;
+  }
+
+  get ContentType(): string {
+    return this.contentType;
+  }
+
+  set ContentType(value: string) {
+    this.pkg.ensureOpen();
+    this.contentType = value;
+    this.pkg.modified = true;
+  }
 
   Stream(): ReadableStream<Uint8Array> {
     const bytes = this.ReadAllBytes();
@@ -167,15 +267,19 @@ export class Part {
   }
 
   ReadAllBytes(): Uint8Array {
+    this.pkg.ensureOpen();
     return this.content.slice();
   }
 
   ReadAllText(): string {
+    this.pkg.ensureOpen();
     return new TextDecoder().decode(this.content);
   }
 
   setContent(content: Uint8Array): void {
+    this.pkg.ensureOpen();
     this.content = content;
+    this.pkg.modified = true;
   }
 }
 
@@ -186,8 +290,9 @@ export interface SupplementaryRelationship {
 
 export class Packaging {
   Create = async (path: string): Promise<PackageReadWrite> => {
-    const pkg = new PackageBase(path, true, new FileSink(path));
+    const pkg = new PackageBase(path, true, await FileSink.create(path));
     initializeNewPackage(pkg);
+    pkg.modified = true;
 
     const result = new PackageReadWrite(path, pkg);
     const specs = await result.Specs();
@@ -199,6 +304,7 @@ export class Packaging {
   CreateInStream = async (stream: ReadWriteSeeker): Promise<PackageReadWrite> => {
     const pkg = new PackageBase('', true, new StreamSink(stream));
     initializeNewPackage(pkg);
+    pkg.modified = true;
     return new PackageReadWrite('', pkg);
   };
 
@@ -218,7 +324,7 @@ export class Packaging {
   OpenReadWrite = async (path: string): Promise<PackageReadWrite> => {
     const fs = await import('node:fs/promises');
     const bytes = await fs.readFile(path);
-    const pkg = openFromBytes(new Uint8Array(bytes), path, true, new FileSink(path));
+    const pkg = openFromBytes(new Uint8Array(bytes), path, true, await FileSink.create(path));
     return new PackageReadWrite(path, pkg);
   };
 
@@ -249,11 +355,32 @@ export class PackageRead {
     protected readonly base: PackageBase
   ) {}
 
+  /**
+   * Close the package.
+   *
+   * A read-write package is flushed first if it has been modified since it was
+   * opened or last flushed. Closing an already closed package does nothing.
+   *
+   * Once closed, the package and its parts can not be used anymore; their
+   * methods throw {@link ErrPackageClosed}.
+   *
+   * Use {@link WithPackage} if a failed modification should not be written.
+   */
   Close(): void {
-    return;
+    this.base.closed = true;
+  }
+
+  /**
+   * Close the package like {@link Close}, but flush asynchronously.
+   *
+   * Use this for streams whose `writeAll` returns a Promise.
+   */
+  async CloseAsync(): Promise<void> {
+    this.base.closed = true;
   }
 
   async Specs(): Promise<Part[]> {
+    this.base.ensureOpen();
     const result: Part[] = [];
     const rels = this.base.getRelationshipsByType(this.base.originURI, RelationTypeAasxSpec);
 
@@ -285,10 +412,12 @@ export class PackageRead {
   }
 
   async IsSpec(part: Part): Promise<boolean> {
+    this.base.ensureOpen();
     return this.base.hasRelationship(this.base.originURI, pathFromUri(part.URI), RelationTypeAasxSpec);
   }
 
   async SupplementariesFor(spec: Part): Promise<Part[]> {
+    this.base.ensureOpen();
     const result: Part[] = [];
     const rels = this.base.getRelationshipsByType(pathFromUri(spec.URI), RelationTypeAasxSupplementary);
 
@@ -322,12 +451,14 @@ export class PackageRead {
   }
 
   async Parts(): Promise<Part[]> {
+    this.base.ensureOpen();
     return Array.from(this.base.parts.values()).sort((left, right) =>
       pathFromUri(left.URI).localeCompare(pathFromUri(right.URI))
     );
   }
 
   async FindPart(uri: URL): Promise<Part | null> {
+    this.base.ensureOpen();
     return this.base.parts.get(normalizeURI(uri)) ?? null;
   }
 
@@ -340,6 +471,7 @@ export class PackageRead {
   }
 
   async Thumbnail(): Promise<Part | null> {
+    this.base.ensureOpen();
     const rels = this.base.getRelationshipsByType('', RelationTypeThumbnail);
     if (rels.length === 0) {
       return null;
@@ -356,8 +488,11 @@ export class PackageRead {
 
 export class PackageReadWrite extends PackageRead {
   async PutPart(uri: URL, contentType: string, content: Uint8Array): Promise<Part> {
+    this.base.ensureOpen();
     const normalized = normalizeURI(uri);
     const bytes = content.slice();
+
+    this.base.modified = true;
 
     let part = this.base.parts.get(normalized);
     if (part) {
@@ -373,6 +508,7 @@ export class PackageReadWrite extends PackageRead {
   }
 
   async PutPartFromStream(uri: URL, contentType: string, stream: ReadableStream<Uint8Array>): Promise<Part> {
+    this.base.ensureOpen();
     const reader = stream.getReader();
     const chunks: Uint8Array[] = [];
 
@@ -398,30 +534,41 @@ export class PackageReadWrite extends PackageRead {
   }
 
   async DeletePart(part: Part): Promise<void> {
+    this.base.ensureOpen();
     const normalized = normalizeURI(part.URI);
-    this.base.parts.delete(normalized);
+    // Deleting a part which does not exist must not mark the package modified.
+    if (this.base.parts.delete(normalized)) {
+      this.base.modified = true;
+    }
     this.base.entryNames.delete(normalized);
-    this.base.removeAllRelationshipsWithSourceOrTarget(pathFromUri(part.URI));
+    if (this.base.removeAllRelationshipsWithSourceOrTarget(pathFromUri(part.URI))) {
+      this.base.modified = true;
+    }
     Ensure(!this.base.parts.has(normalized), 'The part should not exist in the package anymore.');
   }
 
   async MakeSpec(part: Part): Promise<void> {
+    this.base.ensureOpen();
     if (this.base.hasRelationship(this.base.originURI, pathFromUri(part.URI), RelationTypeAasxSpec)) {
       return;
     }
 
+    this.base.modified = true;
     this.base.addRelationship(this.base.originURI, pathFromUri(part.URI), RelationTypeAasxSpec);
   }
 
   async UnmakeSpec(part: Part): Promise<void> {
+    this.base.ensureOpen();
     const isSpec = this.base.hasRelationship(this.base.originURI, pathFromUri(part.URI), RelationTypeAasxSpec);
     Require(isSpec, 'The part fulfills the spec property.');
 
+    this.base.modified = true;
     this.base.removeRelationship(this.base.originURI, pathFromUri(part.URI), RelationTypeAasxSpec);
     this.base.relationships.delete(normalizeURI(part.URI));
   }
 
   async RelateSupplementaryToSpec(supplementary: Part, spec: Part): Promise<void> {
+    this.base.ensureOpen();
     const isSpec = this.base.hasRelationship(this.base.originURI, pathFromUri(spec.URI), RelationTypeAasxSpec);
     Require(isSpec, 'The part fulfills the spec property.');
 
@@ -429,17 +576,24 @@ export class PackageReadWrite extends PackageRead {
       return;
     }
 
+    this.base.modified = true;
     this.base.addRelationship(pathFromUri(spec.URI), pathFromUri(supplementary.URI), RelationTypeAasxSupplementary);
   }
 
   async UnrelateSupplementaryFromSpec(supplementary: Part, spec: Part): Promise<void> {
+    this.base.ensureOpen();
     const isSpec = this.base.hasRelationship(this.base.originURI, pathFromUri(spec.URI), RelationTypeAasxSpec);
     Require(isSpec, 'The part fulfills the spec property.');
 
+    if (this.base.hasRelationship(pathFromUri(spec.URI), pathFromUri(supplementary.URI), RelationTypeAasxSupplementary)) {
+      this.base.modified = true;
+    }
     this.base.removeRelationship(pathFromUri(spec.URI), pathFromUri(supplementary.URI), RelationTypeAasxSupplementary);
   }
 
   async SetThumbnail(part: Part): Promise<void> {
+    this.base.ensureOpen();
+    this.base.modified = true;
     const rels = this.base.getRelationshipsByType('', RelationTypeThumbnail);
     for (const rel of rels) {
       this.base.removeRelationship('', rel.target, RelationTypeThumbnail);
@@ -449,18 +603,93 @@ export class PackageReadWrite extends PackageRead {
   }
 
   async UnsetThumbnail(): Promise<void> {
+    this.base.ensureOpen();
     const rels = this.base.getRelationshipsByType('', RelationTypeThumbnail);
+    if (rels.length > 0) {
+      this.base.modified = true;
+    }
     for (const rel of rels) {
       this.base.removeRelationship('', rel.target, RelationTypeThumbnail);
     }
   }
 
   async Flush(): Promise<Uint8Array> {
+    this.base.ensureOpen();
     const bytes = this.writeToBytes();
+    // Clear the flag before awaiting the write so that changes made while
+    // writing are not lost; restore it if the write fails.
+    this.base.modified = false;
     if (this.base.sink) {
-      await this.base.sink.write(bytes);
+      try {
+        await this.base.sink.write(bytes);
+      } catch (error) {
+        this.base.modified = true;
+        throw error;
+      }
     }
     return bytes;
+  }
+
+  /**
+   * Write the pending changes synchronously.
+   *
+   * Throws if the package was opened on a stream whose `writeAll` returns a
+   * Promise; use {@link Flush} for such streams. The first such call has already
+   * started the write, but it is not confirmed, so the package stays modified.
+   */
+  FlushSync(): Uint8Array {
+    this.base.ensureOpen();
+    const bytes = this.writeToBytes();
+    if (this.base.sink) {
+      this.base.sink.writeSync(bytes);
+    }
+    this.base.modified = false;
+    return bytes;
+  }
+
+  /**
+   * Flush the pending changes synchronously, if there are any, and close the
+   * package.
+   *
+   * Throws if the package was opened on a stream whose `writeAll` returns a
+   * Promise; use {@link CloseAsync} for such streams. If the flush fails, the
+   * package stays open so that you can retry or {@link Discard} it.
+   */
+  override Close(): void {
+    if (this.base.closed) {
+      return;
+    }
+    if (this.base.modified && this.base.sink) {
+      this.FlushSync();
+    }
+    this.base.closed = true;
+  }
+
+  /**
+   * Flush the pending changes asynchronously, if there are any, and close the
+   * package.
+   *
+   * If the flush fails, the package stays open so that you can retry or
+   * {@link Discard} it.
+   */
+  override async CloseAsync(): Promise<void> {
+    if (this.base.closed) {
+      return;
+    }
+    if (this.base.modified && this.base.sink) {
+      await this.Flush();
+    }
+    this.base.closed = true;
+  }
+
+  /**
+   * Close the package without writing the pending changes.
+   *
+   * Discard is a no-op if the package has already been closed, so you can call
+   * it unconditionally on an error path, after a successful {@link Close}.
+   */
+  Discard(): void {
+    this.base.closed = true;
   }
 
   private writeToBytes(): Uint8Array {
@@ -485,6 +714,40 @@ export class PackageReadWrite extends PackageRead {
     }
 
     return zipSync(files, { level: 0 });
+  }
+}
+
+/**
+ * Run `body` on the package and close it afterwards, like a `with` block.
+ *
+ * If `body` completes, the package is closed with {@link PackageRead.CloseAsync},
+ * which flushes a modified read-write package. If `body` throws, a read-write
+ * package is discarded without flushing, so a half-done modification never
+ * reaches the file or stream, and the error is re-thrown. If the final flush
+ * fails, the package is discarded as well and the error of the flush is thrown.
+ *
+ * @example
+ * await WithPackage(packaging.OpenReadWrite(path), async (pkg) => {
+ *   await pkg.PutPart(uri, 'application/json', content);
+ * });
+ */
+export async function WithPackage<P extends PackageRead, T>(
+  pkg: P | Promise<P>,
+  body: (pkg: P) => T | Promise<T>
+): Promise<T> {
+  const opened = await pkg;
+  try {
+    const result = await body(opened);
+    await opened.CloseAsync();
+    return result;
+  } finally {
+    // Like `defer pkg.Discard()` in the Go library: a no-op after a successful
+    // close, otherwise the pending changes are dropped.
+    if (opened instanceof PackageReadWrite) {
+      opened.Discard();
+    } else {
+      opened.Close();
+    }
   }
 }
 
