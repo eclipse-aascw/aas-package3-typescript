@@ -10,6 +10,7 @@ import * as Entry from '../src/index';
 import {
   ErrInvalidFormat,
   ErrNoOriginPart,
+  ErrPackageClosed,
   NewPackaging,
   RelationTypeAasxOrigin,
   RelationTypeAasxSpec,
@@ -833,6 +834,210 @@ describe('Close and WithPackage', () => {
     const bytes = await emptyPackageBytes();
     const specs = await WithPackage(NewPackaging().OpenReadFromBytes(bytes), (pkg) => pkg.Specs());
     expect(specs).toHaveLength(0);
+  });
+
+  test('deleting a part which does not exist does not cause a write', async () => {
+    const stream = countingStream(await emptyPackageBytes());
+    const pkg = await NewPackaging().OpenReadWriteFromStream(stream);
+    const ghost = await pkg.PutPart(specUri, 'application/xml', new TextEncoder().encode('<aas/>'));
+    await pkg.DeletePart(ghost);
+    await pkg.Flush();
+    expect(stream.writes()).toBe(1);
+
+    await pkg.DeletePart(ghost);
+    pkg.Close();
+
+    expect(stream.writes()).toBe(1);
+  });
+
+  test('deleting an existing part causes a write', async () => {
+    const stream = countingStream(await emptyPackageBytes());
+    const pkg = await NewPackaging().OpenReadWriteFromStream(stream);
+    const spec = await pkg.PutPart(specUri, 'application/xml', new TextEncoder().encode('<aas/>'));
+    await pkg.MakeSpec(spec);
+    await pkg.Flush();
+
+    await pkg.DeletePart(spec);
+    pkg.Close();
+
+    expect(stream.writes()).toBe(2);
+    const reopened = await NewPackaging().OpenReadFromBytes(stream.readAll());
+    expect(await reopened.FindPart(specUri)).toBeNull();
+    expect(await reopened.Specs()).toHaveLength(0);
+  });
+
+  test('a closed package and its parts can not be used anymore', async () => {
+    const stream = countingStream(await emptyPackageBytes());
+    const pkg = await NewPackaging().OpenReadWriteFromStream(stream);
+    const part = await pkg.PutPart(specUri, 'application/xml', new TextEncoder().encode('<aas/>'));
+    pkg.Close();
+
+    await expect(pkg.Parts()).rejects.toThrow(ErrPackageClosed);
+    await expect(pkg.Specs()).rejects.toThrow(ErrPackageClosed);
+    await expect(pkg.FindPart(specUri)).rejects.toThrow(ErrPackageClosed);
+    await expect(pkg.PutPart(specUri, 'application/xml', new Uint8Array())).rejects.toThrow(ErrPackageClosed);
+    await expect(pkg.DeletePart(part)).rejects.toThrow(ErrPackageClosed);
+    await expect(pkg.Flush()).rejects.toThrow(ErrPackageClosed);
+    expect(() => pkg.FlushSync()).toThrow(ErrPackageClosed);
+    expect(() => part.ReadAllBytes()).toThrow(ErrPackageClosed);
+    expect(() => part.ReadAllText()).toThrow(ErrPackageClosed);
+    expect(() => part.setContent(new Uint8Array())).toThrow(ErrPackageClosed);
+    expect(() => {
+      part.ContentType = 'text/plain';
+    }).toThrow(ErrPackageClosed);
+    expect(stream.writes()).toBe(1);
+  });
+
+  test('a closed read-only package can not be used anymore', async () => {
+    const pkg = await NewPackaging().OpenReadFromBytes(await emptyPackageBytes());
+    pkg.Close();
+
+    await expect(pkg.Parts()).rejects.toThrow(ErrPackageClosed);
+  });
+
+  test('a discarded package can not be flushed anymore', async () => {
+    const stream = countingStream(await emptyPackageBytes());
+    const pkg = await NewPackaging().OpenReadWriteFromStream(stream);
+    await pkg.PutPart(specUri, 'application/xml', new TextEncoder().encode('<aas/>'));
+    pkg.Discard();
+
+    await expect(pkg.Flush()).rejects.toThrow(ErrPackageClosed);
+    expect(stream.writes()).toBe(0);
+  });
+
+  test('Discard after Close is a no-op', async () => {
+    const stream = countingStream(await emptyPackageBytes());
+    const pkg = await NewPackaging().OpenReadWriteFromStream(stream);
+    await pkg.PutPart(specUri, 'application/xml', new TextEncoder().encode('<aas/>'));
+    try {
+      pkg.Close();
+    } finally {
+      pkg.Discard();
+    }
+
+    expect(stream.writes()).toBe(1);
+    const reopened = await NewPackaging().OpenReadFromBytes(stream.readAll());
+    expect(await reopened.FindPart(specUri)).not.toBeNull();
+  });
+
+  test('Close of an async stream names the asynchronous alternatives', async () => {
+    const stream = asyncStream(await emptyPackageBytes());
+    const pkg = await NewPackaging().OpenReadWriteFromStream(stream);
+    await pkg.PutPart(specUri, 'application/xml', new TextEncoder().encode('<aas/>'));
+
+    expect(() => pkg.Close()).toThrow(/use Flush\(\) or CloseAsync\(\)/);
+  });
+
+  test('a failed synchronous flush to an async stream does not start further writes', async () => {
+    let started = 0;
+    let finished = 0;
+    const order: string[] = [];
+    let bytes = await emptyPackageBytes();
+    const stream = {
+      readAll: () => bytes,
+      writeAll: async (data: Uint8Array) => {
+        const index = started;
+        started += 1;
+        order.push(`start ${index}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        bytes = data.slice();
+        finished += 1;
+        order.push(`end ${index}`);
+      }
+    };
+    const pkg = await NewPackaging().OpenReadWriteFromStream(stream);
+    await pkg.PutPart(specUri, 'application/xml', new TextEncoder().encode('<aas/>'));
+
+    expect(() => pkg.Close()).toThrow(/CloseAsync/);
+    expect(() => pkg.FlushSync()).toThrow(/CloseAsync/);
+    expect(started).toBe(1);
+
+    await pkg.CloseAsync();
+
+    // The asynchronous write waits for the unconfirmed one instead of racing it.
+    expect(order).toEqual(['start 0', 'end 0', 'start 1', 'end 1']);
+    expect(finished).toBe(2);
+    const reopened = await NewPackaging().OpenReadFromBytes(bytes);
+    expect(await reopened.FindPart(specUri)).not.toBeNull();
+  });
+
+  test('Close detects thenables which are not native Promises', async () => {
+    let bytes = await emptyPackageBytes();
+    const stream = {
+      readAll: () => bytes,
+      writeAll: (data: Uint8Array): void | Promise<void> =>
+        ({
+          then(resolve: () => void) {
+            bytes = data.slice();
+            resolve();
+          }
+        }) as unknown as Promise<void>
+    };
+    const pkg = await NewPackaging().OpenReadWriteFromStream(stream);
+    await pkg.PutPart(specUri, 'application/xml', new TextEncoder().encode('<aas/>'));
+
+    expect(() => pkg.Close()).toThrow(/CloseAsync/);
+    await pkg.CloseAsync();
+
+    const reopened = await NewPackaging().OpenReadFromBytes(bytes);
+    expect(await reopened.FindPart(specUri)).not.toBeNull();
+  });
+
+  test('a failed flush keeps the package modified', async () => {
+    let fail = true;
+    let bytes = await emptyPackageBytes();
+    const stream = {
+      readAll: () => bytes,
+      writeAll: async (data: Uint8Array) => {
+        if (fail) {
+          throw new Error('write failed');
+        }
+        bytes = data.slice();
+      }
+    };
+    const pkg = await NewPackaging().OpenReadWriteFromStream(stream);
+    await pkg.PutPart(specUri, 'application/xml', new TextEncoder().encode('<aas/>'));
+
+    await expect(pkg.Flush()).rejects.toThrow('write failed');
+    await expect(pkg.CloseAsync()).rejects.toThrow('write failed');
+
+    fail = false;
+    await pkg.CloseAsync();
+    const reopened = await NewPackaging().OpenReadFromBytes(bytes);
+    expect(await reopened.FindPart(specUri)).not.toBeNull();
+  });
+
+  test('WithPackage discards the package if the final flush fails', async () => {
+    const initial = await emptyPackageBytes();
+    let opened: Awaited<ReturnType<ReturnType<typeof NewPackaging>['OpenReadWriteFromStream']>> | null = null;
+    const stream = {
+      readAll: () => initial,
+      writeAll: async () => {
+        throw new Error('write failed');
+      }
+    };
+
+    await expect(
+      WithPackage(NewPackaging().OpenReadWriteFromStream(stream), async (pkg) => {
+        opened = pkg;
+        await pkg.PutPart(specUri, 'application/xml', new TextEncoder().encode('<aas/>'));
+      })
+    ).rejects.toThrow('write failed');
+
+    expect(opened).not.toBeNull();
+    await expect(opened!.Parts()).rejects.toThrow(ErrPackageClosed);
+  });
+
+  test('WithPackage closes a read-only package when the body throws', async () => {
+    const pkg = await NewPackaging().OpenReadFromBytes(await emptyPackageBytes());
+
+    await expect(
+      WithPackage(pkg, () => {
+        throw new Error('boom');
+      })
+    ).rejects.toThrow('boom');
+
+    await expect(pkg.Parts()).rejects.toThrow(ErrPackageClosed);
   });
 });
 

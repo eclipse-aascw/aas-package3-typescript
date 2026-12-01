@@ -64,6 +64,9 @@ changes to the file. If the callback throws, the changes are discarded and the
 file is left as it was. You can still call `Flush()` to save in the middle of a
 session.
 
+If you are upgrading from 1.1.0 or earlier, note that `Close()` now flushes a
+modified package. See [Migrating from 1.1.0 and earlier](doc/getting-started/installation.md#migrating-from-110-and-earlier).
+
 To read from the package:
 
 ```ts
@@ -148,7 +151,7 @@ npm install aas-package3-typescript
 | `FindPart(uri)` | Find a part by URI (returns null if not found) |
 | `MustPart(uri)` | Get a part by URI (throws if not found) |
 | `Thumbnail()` | Get the package thumbnail |
-| `Close()` | Close the package; a modified read-write package is flushed synchronously first |
+| `Close()` | Close the package; a modified read-write package is flushed synchronously first. Afterwards, the package and its parts throw `ErrPackageClosed` |
 | `CloseAsync()` | Like `Close()`, but flushes asynchronously (needed for streams whose `writeAll` returns a Promise) |
 
 ### PackageReadWrite Methods
@@ -168,7 +171,7 @@ Inherits all `PackageRead` methods, plus:
 | `UnsetThumbnail()` | Remove the package thumbnail |
 | `Flush()` | Write pending changes |
 | `FlushSync()` | Write pending changes synchronously |
-| `Discard()` | Close the package without writing pending changes |
+| `Discard()` | Close the package without writing pending changes; a no-op if the package is already closed |
 
 ## Versioning
 
