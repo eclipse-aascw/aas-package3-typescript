@@ -12,6 +12,8 @@ path = [
     "AUTHORS",
     "README.md",
     "CONTRIBUTING.md",
+    "NOTICE.md",
+    "SECURITY.md",
     "doc/**/*.md",
     "package.json",
     "package-lock.json",

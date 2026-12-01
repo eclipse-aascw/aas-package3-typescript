@@ -8,6 +8,8 @@
 
 Aas-package3-typescript is a library for reading and writing packaged file format of an [Asset Administration Shell (AAS)] in TypeScript.
 
+aas-package3-typescript is part of the [Eclipse AAS Core Works](https://projects.eclipse.org/projects/dt.aascw) project.
+
 [Asset Administration Shell (AAS)]: https://www.plattform-i40.de/PI40/Redaktion/DE/Downloads/Publikation/Details_of_the_Asset_Administration_Shell_Part1_V3.html
 
 ## Status
