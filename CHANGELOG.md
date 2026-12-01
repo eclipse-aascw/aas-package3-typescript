@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 (2026-12-01)
 
 * Add SECURITY.md and NOTICE.md, and complete the package metadata (`author`, `bugs` and `homepage`) (#129)
 * Add REUSE-compliant copyright and license headers (#111)
