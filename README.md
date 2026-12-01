@@ -22,6 +22,8 @@ The library is written in TypeScript and supports Node.js as well as browser/in-
 
 The full documentation is available at [doc/index.md](doc/index.md).
 
+Please see the [Changelog](CHANGELOG.md) for the list of changes between versions.
+
 ### Teaser
 
 Here are short snippets to demonstrate how you can use the library.

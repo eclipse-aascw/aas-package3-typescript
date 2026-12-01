@@ -10,6 +10,7 @@ version = 1
 [[annotations]]
 path = [
     "AUTHORS",
+    "CHANGELOG.md",
     "README.md",
     "CONTRIBUTING.md",
     "NOTICE.md",
