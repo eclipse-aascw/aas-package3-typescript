@@ -9,11 +9,16 @@
     "zip",
     "xml"
   ],
+  "author": "Eclipse AAS Core Works contributors",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/eclipse-aascw/aas-package3-typescript.git"
   },
+  "bugs": {
+    "url": "https://github.com/eclipse-aascw/aas-package3-typescript/issues"
+  },
+  "homepage": "https://github.com/eclipse-aascw/aas-package3-typescript#readme",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -26,7 +31,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "build": "tsup",

@@ -4,21 +4,48 @@
 
 version: 2
 updates:
-  - package-ecosystem: "github-actions"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    commit-message:
-      prefix: "ci"
-
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
       interval: "weekly"
+    # Wait before adopting new releases so that compromised or broken versions
+    # are more likely to be caught upstream first. Security updates are not
+    # delayed. Our own xmlsax-typescript is taken right away.
+    cooldown:
+      default-days: 7
+      exclude:
+        - "xmlsax-typescript"
     groups:
+      # One PR per tool chain, so that packages which must move together do.
       vitest-stack:
         patterns:
           - "vitest"
           - "@vitest/*"
+      lint-and-format:
+        patterns:
+          - "eslint"
+          - "eslint-*"
+          - "@typescript-eslint/*"
+          - "prettier"
+      # Everything else in the dev. dependencies, minor and patch only;
+      # major updates of those come as separate PRs.
+      dev-dependencies:
+        dependency-type: "development"
+        update-types:
+          - "minor"
+          - "patch"
     commit-message:
       prefix: "deps"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "ci"
